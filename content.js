@@ -120,6 +120,16 @@
   I?.bind(shadow);
   if(I)host.lang=I.locale.replace('_','-');
   document.documentElement.append(host);
+  // Keep the decorative frame above the page without promoting the bar.
+  const nativeTipFrame=document.createElement('div');
+  nativeTipFrame.setAttribute('aria-hidden','true');
+  nativeTipFrame.style.cssText='all:initial;position:fixed;inset:0;z-index:2147483602;box-sizing:border-box;pointer-events:none;display:none';
+  document.documentElement.append(nativeTipFrame);
+  function setNativeTipLayer(active) {
+    document.documentElement.toggleAttribute('data-thread-colors-native-tip-layer',active);
+    const display=active?'block':'none';if(nativeTipFrame.style.display!==display)nativeTipFrame.style.display=display;
+    if(active) {const border=cfg.border+'px solid '+cfg.color;if(nativeTipFrame.style.border!==border)nativeTipFrame.style.border=border;}
+  }
   const $ = s => shadow.querySelector(s);
   // Explicitly requested, bounded performance sampling. No text, IDs or values.
   let perfSession=null, perfTimer=0, perfLongTasks=null;
@@ -191,6 +201,7 @@
        at viewport height for page-owned floating placement/collision checks. */
     html[data-thread-colors-active] {min-height:100dvh!important;}
     html[data-thread-colors-active] body {position:fixed!important;inset:var(--thread-colors-height) 0 0!important;margin:0!important;width:auto!important;height:auto!important;min-height:0!important;overflow:auto!important;transform:translateZ(0)!important;}
+    html[data-thread-colors-active][data-thread-colors-native-tip-layer] body {z-index:2147483601!important;}
     html[data-thread-colors-active] body > :is(#__next,#root,.h-dvh,.h-screen) {height:100%!important;min-height:0!important;}
     html[data-thread-colors-active] body > :is(.min-h-dvh,.min-h-screen) {min-height:100%!important;}
     html[data-thread-colors-active] [data-thread-colors-height-shell] {max-height:calc(100dvh - var(--thread-colors-height))!important;}
@@ -261,20 +272,42 @@
       if(el.matches('span[role="img"]')&&el.parentElement?.closest('button,[role="button"],[aria-describedby]'))return null;
       return el;
     }
+    // Only the measured decorative direct child of a native menu button may own this reference.
+    function childOwner(el) {
+      if(!el.matches('button[aria-haspopup="menu"]'))return null;
+      const refs=el.querySelectorAll('[aria-describedby]');
+      if(refs.length!==1)return null;
+      const child=refs[0];
+      return child.parentElement===el&&child.matches('span[aria-hidden="true"]')&&
+        !child.matches('[role],[tabindex],[contenteditable],[hidden],[inert]')&&
+        !child.querySelector('button,a[href],input,select,textarea,[tabindex],[contenteditable]')?child:null;
+    }
     function owners(el) {
       const result=[el],w=el.parentElement;
       if(el.matches('button,[role="button"]')&&w?.tagName==='SPAN'&&w.children.length===1&&w.firstElementChild===el&&
         !w.matches('[tabindex],[contenteditable],[hidden],[inert],[aria-hidden="true"]')&&
         (!w.hasAttribute('role')||['presentation','none'].includes(w.getAttribute('role')))&&
         w.querySelectorAll('button,[role="button"],a[href],input,select,textarea,[tabindex],[contenteditable]').length===1)result.push(w);
+      const child=childOwner(el);if(child)result.push(child);
       return result;
     }
     function resolve(el,barBottom) {
+      // Diagnostics can start at the reference owner; runtime starts at the button.
+      const candidate=source(el),child=candidate&&childOwner(candidate);
+      if(child===el)el=candidate;
       const reasons=[],o=owners(el),ids=o.flatMap(tokens),tips=[];
+      const anchor=childOwner(el)||el;
+      if(anchor!==el) {
+        if(tokens(el).length||o.some(owner=>owner!==anchor&&tokens(owner).length)||
+          anchor.matches('[aria-controls],[aria-labelledby],[aria-details]'))reasons.push('conflicting-child-reference');
+        if(!anchor.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))reasons.push('description-source-not-visible');
+      }
       if(!el.matches(sourceSelector))reasons.push('trigger-not-button');
       if(source(el)!==el)reasons.push('excluded-or-conflicting-source');
       if(!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))reasons.push('description-source-not-visible');
-      const b=el.getBoundingClientRect();
+      const b=anchor.getBoundingClientRect(),control=el.getBoundingClientRect();
+      if(anchor!==el&&(!control.width||!control.height||control.top<barBottom-1||control.bottom>barBottom+96||
+        b.left<control.left||b.right>control.right||b.top<control.top||b.bottom>control.bottom))reasons.push('outside-upper-control-range');
       if(!b.width||!b.height||!Number.isFinite(barBottom)||b.top<barBottom-1||b.bottom>barBottom+96)reasons.push('outside-upper-control-range');
       if(!ids.length)reasons.push('button-has-no-describedby');
       if(ids.length>4)reasons.push('description-count-exceeds-four');
@@ -288,9 +321,9 @@
       if(tips.length!==1)reasons.push('linked-tooltip-count-not-one');
       const tip=tips.length===1?tips[0]:null;
       if(tip?.closest(excluded))reasons.push('excluded-tooltip-context');
-      return {source:el,owners:o,ids,tip,rect:b,reasons:[...new Set(reasons)]};
+      return {source:el,anchor,owners:o,ids,tip,rect:b,reasons:[...new Set(reasons)]};
     }
-    function structures(relation) {
+    function structures(relation,{paintOnly=false}={}) {
       const tip=relation.tip;
       if(!tip)return {absolute:{target:null,reasons:['no-unique-tooltip']},fixed:{target:null,reasons:['no-unique-tooltip']}};
       const parent=tip.parentElement,portal=parent?.parentElement,root=portal?.parentElement;
@@ -299,6 +332,7 @@
       if(css.rotate!=='none')common.push('rotate-not-none');
       if(css.scale!=='none')common.push('scale-not-none');
       const a=[...common],f=[...common];
+      if(relation.anchor!==relation.source)a.push('child-reference-requires-fixed-portal');
       if(!tip.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))f.push('not-visible');
       if(parent!==document.body&&!(portal===document.body&&getComputedStyle(parent).display==='contents'))a.push('unverified-portal-structure');
       if(tip.offsetParent!==document.body)a.push('offset-parent-not-body');
@@ -309,7 +343,7 @@
         tip.querySelector('button,a[href],input,select,textarea,[tabindex],[contenteditable],[role="menu"],[role="dialog"]'))f.push('unverified-fixed-portal-structure');
       if(!f.includes('unverified-fixed-portal-structure')) {
         const w=getComputedStyle(parent),p=getComputedStyle(portal),r=getComputedStyle(root);
-        if(css.position!=='static'||css.pointerEvents!=='auto'||tip.offsetParent!==parent||w.position!=='fixed'||parent.offsetParent!==portal||
+        if(css.position!=='static'||(css.pointerEvents!=='auto'&&!(paintOnly&&relation.anchor!==relation.source&&css.pointerEvents==='none'))||tip.offsetParent!==parent||w.position!=='fixed'||parent.offsetParent!==portal||
           p.position!=='fixed'||p.contain!=='layout'||p.pointerEvents!=='none'||portal.offsetParent!==document.body||r.position!=='static')f.push('unsupported-fixed-coordinate-system');
         for(const el of [parent,portal,root,document.body,document.documentElement]) {
           const c=getComputedStyle(el);
@@ -333,6 +367,7 @@
   const tooltipOwnStyles=new WeakMap();
   function releaseTooltipStyles() {
     const own=tooltipCorrection;tooltipCorrection=null;
+    if(own?.kind==='native-layer')setNativeTipLayer(false);
     if(!own)return;
     try {own.resize?.disconnect();}catch {}
     for(const part of [own,...own.parts]) {
@@ -357,7 +392,7 @@
     const epoch=++tooltipEpoch;
     tooltipSession={epoch,status:'waiting',source:tooltipTrigger,ids:[],updates:[],totalUpdates:0,timer:0,watch:null};
     tooltipSession.watch=new MutationObserver(tooltipMutations);
-    tooltipSession.watch.observe(document.body,{subtree:true,attributes:true,attributeOldValue:true,attributeFilter:['id','inert','aria-describedby']});
+    tooltipSession.watch.observe(document.body,{subtree:true,attributes:true,attributeOldValue:true,attributeFilter:['id','inert','aria-describedby','aria-controls','aria-labelledby','aria-details','aria-haspopup','tabindex','contenteditable']});
     tooltipSession.timer=setTimeout(()=>{
       if(tooltipSession?.epoch===epoch&&tooltipSession.status==='waiting')stopTooltip('display-timeout');
     },15000);
@@ -399,7 +434,10 @@
     if(next!==tooltipTrigger){clearTooltipCorrection();tooltipTrigger=next;tooltipSession=null;}
     requestTooltipCheck();
   }
-  function tooltipOver(e){tooltipHover=tooltipSource(e.target);selectTooltipTrigger();}
+  function tooltipOver(e){
+    tooltipHover=tooltipSource(e.target);
+    selectTooltipTrigger();
+  }
   function tooltipOut(e){if(e.relatedTarget instanceof Node&&tooltipHover?.contains(e.relatedTarget))return;tooltipHover=null;selectTooltipTrigger();}
   function tooltipFocusIn(e){tooltipHover=null;tooltipFocus=tooltipSource(e.target);selectTooltipTrigger();}
   function tooltipFocusOut(e){if(e.relatedTarget instanceof Node&&tooltipFocus?.contains(e.relatedTarget))return;tooltipFocus=null;selectTooltipTrigger();}
@@ -413,7 +451,7 @@
     return {x:Math.round((x-nativeX)*100)/100,y:Math.round((y-nativeY)*100)/100};
   }
   function prepareTooltipState(kind,target,relation) {
-    const state={el:target,tip:relation.tip,kind,properties:{},parts:[],shiftX:0,shiftY:0,wrapped:false,resize:null};
+    const state={el:target,tip:relation.tip,anchor:relation.anchor,kind,properties:{},parts:[],shiftX:0,shiftY:0,wrapped:false,resize:null};
     tooltipCorrection=state; // Own partial writes before any operation can throw.
     if(kind==='fixed') {
       for(const el of [target,relation.tip]) {
@@ -429,6 +467,7 @@
     const epoch=tooltipEpoch;
     state.resize=new ResizeObserver(()=>{if(epoch===tooltipEpoch)requestTooltipCheck();});
     state.resize.observe(relation.tip);state.resize.observe(relation.source);
+    if(relation.anchor!==relation.source)state.resize.observe(relation.anchor);
     return state;
   }
   function correctTooltip() {
@@ -442,11 +481,33 @@
       waitTooltip('unresolved');return;
     }
     const shapes=tooltipPolicy.structures(relation);
-    const kind=!shapes.fixed.reasons.length?'fixed':!shapes.absolute.reasons.length?'absolute':null;
+    const structuralKind=!shapes.fixed.reasons.length?'fixed':!shapes.absolute.reasons.length?'absolute':null;
+    // The linked decorative Folder tooltip can be pointer-transparent.
+    // Accept that shape for painting only, never for the translate fallback.
+    const paintFixed=(!structuralKind&&!panelOpen&&relation.anchor!==source)
+      ?tooltipPolicy.structures(relation,{paintOnly:true}).fixed:null;
+    const paintTarget=paintFixed&&!paintFixed.reasons.length?paintFixed.target:null;
+    let kind=structuralKind;
+    if((structuralKind||paintTarget)&&!panelOpen) {
+      const r=relation.tip.getBoundingClientRect(),band=$('.bar').getBoundingClientRect(),edge=Math.max(4,cfg.border);
+      const top=r.top-(tooltipCorrection?.shiftY||0),left=r.left-(tooltipCorrection?.shiftX||0);
+      if(r.width&&r.height&&top>=edge&&top+r.height<=innerHeight-edge&&left>=edge&&left+r.width<=innerWidth-edge) {
+        if(top<band.bottom)kind='native-layer';
+        else {waitTooltip('native-clear-of-band');return;}
+      }
+    }
     if(!kind){waitTooltip('unresolved');return;}
-    const target=shapes[kind].target,tip=relation.tip;
-    if(tooltipCorrection&&(tooltipCorrection.el!==target||tooltipCorrection.tip!==tip||tooltipCorrection.kind!==kind))releaseTooltipStyles();
+    const target=structuralKind?shapes[structuralKind].target:paintTarget,tip=relation.tip;
+    if(tooltipCorrection&&(tooltipCorrection.el!==target||tooltipCorrection.tip!==tip||tooltipCorrection.anchor!==relation.anchor||tooltipCorrection.kind!==kind))releaseTooltipStyles();
     if(tooltipCorrection&&!tooltipOwnershipIntact(tooltipCorrection)){stopTooltip('page-style-overwrite');return;}
+    if(kind==='native-layer') {
+      if(!tooltipCorrection) {
+        prepareTooltipState(kind,target,relation);
+      }
+      setNativeTipLayer(true);
+      tooltipSession.status='correcting';clearTimeout(tooltipSession.timer);
+      return;
+    }
     const css=getComputedStyle(tip),targetCss=getComputedStyle(target);
     if((!tooltipCorrection&&targetCss.translate!=='none')||(kind==='fixed'&&css.translate!=='none')){waitTooltip('not-placeable');return;}
     let state=tooltipCorrection||prepareTooltipState(kind,target,relation);
@@ -478,7 +539,7 @@
       for(const r of records) {
         if(r.type==='attributes') {
           if(r.attributeName==='style'&&tooltipOwnStyles.has(r.target)&&r.target.getAttribute('style')===tooltipOwnStyles.get(r.target))continue;
-          if(r.target===source||r.target.contains(source)||r.target===document.body||layoutAncestors.has(r.target)||
+          if(r.target===source||source.contains(r.target)||r.target.contains(source)||r.target===document.body||layoutAncestors.has(r.target)||
             (own&&(r.target===own.tip||r.target.contains(own.tip)||own.el.contains(r.target)))||
             (['id','aria-describedby'].includes(r.attributeName)&&[r.oldValue||'',r.target.getAttribute(r.attributeName)||''].some(v=>v.split(/\s+/).some(id=>ids.includes(id))))) {requestTooltipCheck();return;}
         }else if(!source.isConnected||own&&!own.tip.isConnected||r.target===source||r.target.contains(source)||(own&&(r.target.contains(own.tip)||own.el.contains(r.target)))||[...r.addedNodes,...r.removedNodes].some(related)){requestTooltipCheck();return;}
@@ -495,6 +556,8 @@
     if(value)clearRenameSuccess();
     else $('.usage').open=false;
     panelOpen = value;
+    if(value&&tooltipCorrection?.kind==='native-layer')releaseTooltipStyles();
+    requestTooltipCheck();
     $(".panel").hidden = !value;
     $(".open").setAttribute("aria-expanded", String(value));
   }
